@@ -1,0 +1,187 @@
+[
+  {
+    "module": "Autenticação",
+    "path": "/oauth/token",
+    "methods": ["POST"],
+    "description": "Troca authorization_code ou refresh_token por access_token",
+    "scopes": []
+  },
+  {
+    "module": "Produtos",
+    "path": "/produtos",
+    "methods": ["GET", "POST"],
+    "description": "Lista e cria produtos simples",
+    "params": ["pagina", "limite", "criterio", "tipo", "idComponente", "dataInclusaoInicial", "dataInclusaoFinal", "dataAlteracaoInicial", "dataAlteracaoFinal", "idCategoria", "idLoja"]
+  },
+  {
+    "module": "Produtos",
+    "path": "/produtos/{idProduto}",
+    "methods": ["GET", "PUT", "PATCH", "DELETE"],
+    "description": "Obtém, atualiza ou remove um produto específico"
+  },
+  {
+    "module": "Produtos",
+    "path": "/produtos/estruturas",
+    "methods": ["GET", "POST"],
+    "description": "Produtos compostos (estruturas/BOM)"
+  },
+  {
+    "module": "Produtos",
+    "path": "/produtos/variacoes",
+    "methods": ["GET", "POST"],
+    "description": "Produtos com variações (tamanho, cor, etc.)"
+  },
+  {
+    "module": "Contatos",
+    "path": "/contatos",
+    "methods": ["GET", "POST"],
+    "description": "Lista e cria contatos (clientes, fornecedores, transportadoras)",
+    "params": ["pagina", "limite", "criterio", "dataInclusaoInicial", "dataInclusaoFinal", "dataAlteracaoInicial", "dataAlteracaoFinal", "idTipoContato", "idVendedor", "uf", "telefone", "numeroDocumento"]
+  },
+  {
+    "module": "Contatos",
+    "path": "/contatos/{idContato}",
+    "methods": ["GET", "PUT", "PATCH", "DELETE"],
+    "description": "Obtém, atualiza ou remove um contato"
+  },
+  {
+    "module": "Contatos",
+    "path": "/contatos/tipos",
+    "methods": ["GET"],
+    "description": "Lista tipos de contato"
+  },
+  {
+    "module": "Pedidos de Venda",
+    "path": "/pedidos/vendas",
+    "methods": ["GET", "POST"],
+    "description": "Lista e cria pedidos de venda",
+    "params": ["pagina", "limite", "idContato", "idsSituacoes", "dataInicial", "dataFinal", "idVendedor", "idLoja", "numero"]
+  },
+  {
+    "module": "Pedidos de Venda",
+    "path": "/pedidos/vendas/{idPedidoVenda}",
+    "methods": ["GET", "PUT", "PATCH", "DELETE"],
+    "description": "Obtém, atualiza ou remove um pedido de venda"
+  },
+  {
+    "module": "Pedidos de Compra",
+    "path": "/pedidos/compras",
+    "methods": ["GET", "POST"],
+    "description": "Lista e cria pedidos de compra"
+  },
+  {
+    "module": "Estoque",
+    "path": "/estoques/saldos",
+    "methods": ["GET"],
+    "description": "Consulta saldos de estoque por produto/depósito",
+    "params": ["pagina", "limite", "idsProdutos[]", "codigos[]", "idDeposito"]
+  },
+  {
+    "module": "Notas Fiscais",
+    "path": "/nfe",
+    "methods": ["GET", "POST"],
+    "description": "Notas fiscais eletrônicas (NF-e)"
+  },
+  {
+    "module": "Notas Fiscais",
+    "path": "/nfce",
+    "methods": ["GET", "POST"],
+    "description": "Notas fiscais de consumidor eletrônicas (NFC-e)"
+  },
+  {
+    "module": "Categorias",
+    "path": "/categorias/produtos",
+    "methods": ["GET", "POST"],
+    "description": "Categorias de produtos"
+  },
+  {
+    "module": "Categorias",
+    "path": "/categorias/lojas",
+    "methods": ["GET", "POST"],
+    "description": "Categorias de lojas virtuais"
+  },
+  {
+    "module": "Depósitos",
+    "path": "/depositos",
+    "methods": ["GET"],
+    "description": "Lista depósitos/almoxarifados"
+  },
+  {
+    "module": "Vendedores",
+    "path": "/vendedores",
+    "methods": ["GET"],
+    "description": "Lista vendedores"
+  },
+  {
+    "module": "Formas de Pagamento",
+    "path": "/formas-pagamentos",
+    "methods": ["GET"],
+    "description": "Lista formas de pagamento"
+  },
+  {
+    "module": "Naturezas de Operação",
+    "path": "/naturezas-operacoes",
+    "methods": ["GET"],
+    "description": "Lista naturezas de operação fiscal"
+  },
+  {
+    "module": "Situações",
+    "path": "/situacoes/modulos/{idModuloSistema}",
+    "methods": ["GET"],
+    "description": "Situações de um módulo (ex: pedidos, NF-e)"
+  },
+  {
+    "module": "Logística",
+    "path": "/logisticas",
+    "methods": ["GET", "POST"],
+    "description": "Objetos de logística e remessas"
+  },
+  {
+    "module": "Propostas Comerciais",
+    "path": "/propostas-comerciais",
+    "methods": ["GET", "POST"],
+    "description": "Propostas comerciais/orçamentos"
+  },
+  {
+    "module": "Contas a Receber",
+    "path": "/contas/receber",
+    "methods": ["GET", "POST"],
+    "description": "Contas a receber"
+  },
+  {
+    "module": "Contas a Pagar",
+    "path": "/contas/pagar",
+    "methods": ["GET", "POST"],
+    "description": "Contas a pagar"
+  },
+  {
+    "module": "Empresas",
+    "path": "/empresas",
+    "methods": ["GET"],
+    "description": "Dados da empresa/conta Bling"
+  },
+  {
+    "module": "Usuários",
+    "path": "/usuarios",
+    "methods": ["GET"],
+    "description": "Lista usuários da conta"
+  },
+  {
+    "module": "Ordens de Produção",
+    "path": "/ordens-producao",
+    "methods": ["GET", "POST"],
+    "description": "Ordens de produção"
+  },
+  {
+    "module": "Contas Contábeis",
+    "path": "/contas-contabeis",
+    "methods": ["GET"],
+    "description": "Plano de contas contábeis"
+  },
+  {
+    "module": "Categorias Financeiras",
+    "path": "/categorias/receitas-despesas",
+    "methods": ["GET"],
+    "description": "Categorias de receitas e despesas"
+  }
+]
