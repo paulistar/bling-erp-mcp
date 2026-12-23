@@ -19,6 +19,7 @@ import {
   toolError,
   toolResult,
 } from "../src/services/format.js";
+import { getBlingToolManifest } from "../src/tools/index.js";
 
 const originalEnv = { ...process.env };
 const originalFetch = globalThis.fetch;
@@ -227,5 +228,13 @@ describe("Error Sanitization and Response Formatting", () => {
     assert.equal(isAuthorizedHttpRequest("Basic secret123", "secret123"), false);
     assert.equal(isAuthorizedHttpRequest(undefined, "secret123"), false);
     assert.equal(isAuthorizedHttpRequest("Bearer secret123", undefined), false);
+  });
+
+  it("computes deterministic SHA-256 tool manifest entries", () => {
+    const manifest = getBlingToolManifest();
+    assert.ok(manifest.length >= 5);
+    for (const entry of manifest) {
+      assert.match(entry.sha256, /^[a-f0-9]{64}$/);
+    }
   });
 });

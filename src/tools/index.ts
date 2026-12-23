@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,16 +51,25 @@ Limites: 3 req/s, 120.000 req/dia, até 100 registros por página (parâmetro pa
           .optional()
           .describe("Query params, ex: { pagina: 1, limite: 50, criterio: 'camiseta' }"),
         body: z.unknown().optional().describe("Corpo JSON para POST/PUT/PATCH"),
+        confirmDestructiveDelete: z
+          .boolean()
+          .optional()
+          .describe("Obrigatório como true ao executar método DELETE"),
       },
       annotations: {
         readOnlyHint: false,
-        destructiveHint: false,
+        destructiveHint: true,
         idempotentHint: false,
         openWorldHint: true,
       },
     },
-    async ({ method, path, query, body }) => {
+    async ({ method, path, query, body, confirmDestructiveDelete }) => {
       try {
+        if (method === "DELETE" && confirmDestructiveDelete !== true) {
+          throw new Error(
+            "Operação DELETE bloqueada por segurança: defina confirmDestructiveDelete=true após confirmação explícita."
+          );
+        }
         const data = await blingRequest({
           method,
           path,
@@ -271,4 +281,35 @@ export function registerDocsTools(server: McpServer): void {
       });
     }
   );
+
+  server.registerTool(
+    "bling_get_tool_manifest",
+    {
+      title: "Manifesto SHA-256 das tools Bling",
+      description:
+        "Retorna o manifesto canônico com hashes SHA-256 e classificação de segurança das principais tools MCP do servidor.",
+      inputSchema: {},
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async () => toolResult({ server: "bling-mcp-server", tools: getBlingToolManifest() })
+  );
+}
+
+export function getBlingToolManifest() {
+  const catalog = [
+    { name: "bling_get_auth_status", readOnlyHint: true, destructiveHint: false },
+    { name: "bling_search_endpoints", readOnlyHint: true, destructiveHint: false },
+    { name: "bling_get_endpoint_info", readOnlyHint: true, destructiveHint: false },
+    { name: "bling_api_overview", readOnlyHint: true, destructiveHint: false },
+    { name: "bling_api_request", readOnlyHint: false, destructiveHint: true },
+  ];
+  return catalog.map((item) => ({
+    ...item,
+    sha256: createHash("sha256").update(JSON.stringify(item), "utf8").digest("hex"),
+  }));
 }
