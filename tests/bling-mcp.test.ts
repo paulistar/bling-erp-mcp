@@ -1,10 +1,16 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as fc from "fast-check";
 import { z } from "zod";
 import {
   consumeOAuthState,
   getOAuthAuthorizeUrl,
   getAuthStatus,
+  normalizePath,
+  resetTokenStateForTests,
   updateTokens,
   refreshAccessToken,
   blingRequest,
@@ -237,6 +243,145 @@ describe("Error Sanitization and Response Formatting", () => {
     assert.ok(manifest.some((t) => t.name === "bling_get_tool_manifest"));
     for (const entry of manifest) {
       assert.match(entry.sha256, /^[a-f0-9]{64}$/);
+      assert.ok(typeof entry.description === "string" && entry.description.length > 0);
+      assert.ok(Array.isArray(entry.inputSchemaKeys));
+      assert.equal(typeof entry.openWorldHint, "boolean");
+    }
+    const exchangeEntry = manifest.find((t) => t.name === "bling_exchange_code");
+    assert.ok(exchangeEntry?.inputSchemaKeys.includes("state"));
+  });
+});
+
+describe("Security Hardening & Property-Based Fuzz Tests", () => {
+  beforeEach(() => {
+    process.env = { ...originalEnv };
+    resetTokenStateForTests();
+  });
+
+  afterEach(() => {
+    process.env = { ...originalEnv };
+    globalThis.fetch = originalFetch;
+    resetTokenStateForTests();
+  });
+
+  it("fuzz: normalizePath rejects traversal, query/fragment injection, and /Api/v3 prefix collisions", () => {
+    assert.throws(() => normalizePath("/../../secret"));
+    assert.throws(() => normalizePath("/%2e%2e/secret"));
+    assert.throws(() => normalizePath("/produtos?limite=5"));
+    assert.throws(() => normalizePath("/produtos#frag"));
+    assert.throws(() => normalizePath("/produtos\\evil"));
+    assert.equal(normalizePath("/Api/v3_teste"), "/Api/v3_teste");
+    assert.equal(normalizePath("/Api/v3/produtos"), "/produtos");
+
+    fc.assert(
+      fc.property(fc.string(), (raw) => {
+        const hasForbidden =
+          !raw ||
+          raw.includes("..") ||
+          raw.includes("\\") ||
+          raw.includes("?") ||
+          raw.includes("#") ||
+          /%(?:2e|2f|5c)/i.test(raw) ||
+          /[\s\x00-\x1f\x7f]/.test(raw);
+        if (hasForbidden) {
+          assert.throws(() => normalizePath(raw));
+        } else {
+          const out = normalizePath(raw);
+          assert.ok(out.startsWith("/"));
+          const url = new URL(`https://api.bling.com.br/Api/v3${out}`);
+          assert.equal(url.origin, "https://api.bling.com.br");
+          assert.ok(url.pathname.startsWith("/Api/v3/"));
+        }
+      }),
+      { numRuns: 200 }
+    );
+  });
+
+  it("fuzz: OAuth state store enforces single-use validation and bounded capacity (100)", () => {
+    process.env.BLING_CLIENT_ID = "client_fuzz_test";
+    const issuedStates: string[] = [];
+    for (let i = 0; i < 120; i++) {
+      const url = new URL(getOAuthAuthorizeUrl());
+      issuedStates.push(url.searchParams.get("state")!);
+    }
+    // First 20 states were evicted when cap=100 was exceeded
+    for (let i = 0; i < 20; i++) {
+      assert.equal(consumeOAuthState(issuedStates[i]), false);
+    }
+    // Last 100 states are valid once and rejected on replay
+    for (let i = 20; i < 120; i++) {
+      assert.equal(consumeOAuthState(issuedStates[i]), true);
+      assert.equal(consumeOAuthState(issuedStates[i]), false);
+    }
+
+    fc.assert(
+      fc.property(fc.string(), (randomState) => {
+        if (!issuedStates.includes(randomState)) {
+          assert.equal(consumeOAuthState(randomState), false);
+        }
+      }),
+      { numRuns: 100 }
+    );
+  });
+
+  it("fuzz: single-flight refreshAccessToken deduplicates concurrent refreshes", async () => {
+    process.env.BLING_CLIENT_ID = "cid";
+    process.env.BLING_CLIENT_SECRET = "csec";
+
+    await fc.assert(
+      fc.asyncProperty(fc.integer({ min: 2, max: 10 }), async (concurrency) => {
+        resetTokenStateForTests();
+        updateTokens("acc_0", "rt_single_use", 3600);
+        let fetchCount = 0;
+
+        globalThis.fetch = (async () => {
+          fetchCount += 1;
+          await new Promise((r) => setTimeout(r, 10));
+          return new Response(
+            JSON.stringify({
+              access_token: "acc_rotated",
+              refresh_token: "rt_rotated",
+              expires_in: 3600,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }) as typeof fetch;
+
+        const results = await Promise.all(
+          Array.from({ length: concurrency }, () => refreshAccessToken())
+        );
+        assert.equal(fetchCount, 1);
+        for (const res of results) {
+          assert.equal(res.accessToken, "acc_rotated");
+          assert.equal(res.refreshToken, "rt_rotated");
+        }
+      }),
+      { numRuns: 10 }
+    );
+  });
+
+  it("persists rotated tokens to BLING_TOKEN_FILE and handles non-JSON OAuth errors safely", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "bling-tok-"));
+    try {
+      const tokenFile = join(dir, "tokens.json");
+      process.env.BLING_TOKEN_FILE = tokenFile;
+      process.env.BLING_CLIENT_ID = "cid";
+      process.env.BLING_CLIENT_SECRET = "csec";
+      updateTokens("acc_disk", "rt_disk", 0);
+
+      const saved = JSON.parse(readFileSync(tokenFile, "utf8")) as {
+        accessToken: string;
+        expiresAt?: number;
+      };
+      assert.equal(saved.accessToken, "acc_disk");
+      assert.equal(typeof saved.expiresAt, "number");
+
+      globalThis.fetch = (async () =>
+        new Response("<html>502 Bad Gateway</html>", { status: 502 })) as typeof fetch;
+
+      await assert.rejects(() => refreshAccessToken(), /HTTP 502/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

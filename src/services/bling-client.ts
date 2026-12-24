@@ -1,4 +1,9 @@
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { BLING_API_BASE, BLING_OAUTH_TOKEN_URL } from "../constants.js";
+
+const FETCH_TIMEOUT_MS = 20_000;
+const MAX_OAUTH_STATES = 100;
 
 export interface BlingApiResponse {
   data?: unknown;
@@ -17,6 +22,37 @@ export interface TokenState {
 }
 
 let tokenState: TokenState | null = null;
+let inFlightRefresh: Promise<TokenState> | null = null;
+
+function loadTokensFromDisk(): TokenState | null {
+  const tokenFile = process.env.BLING_TOKEN_FILE?.trim();
+  if (!tokenFile || !existsSync(tokenFile)) return null;
+  try {
+    const raw = JSON.parse(readFileSync(tokenFile, "utf8")) as Partial<TokenState>;
+    if (typeof raw.accessToken === "string" && raw.accessToken) {
+      return {
+        accessToken: raw.accessToken,
+        refreshToken: typeof raw.refreshToken === "string" ? raw.refreshToken : "",
+        expiresAt: typeof raw.expiresAt === "number" ? raw.expiresAt : undefined,
+      };
+    }
+  } catch {
+    // Ignore corrupted token file and fall back to env
+  }
+  return null;
+}
+
+function persistTokensToDisk(state: TokenState): void {
+  const tokenFile = process.env.BLING_TOKEN_FILE?.trim();
+  if (!tokenFile) return;
+  mkdirSync(dirname(tokenFile), { recursive: true, mode: 0o700 });
+  const tmpFile = `${tokenFile}.tmp`;
+  writeFileSync(tmpFile, JSON.stringify(state, null, 2), { encoding: "utf8", mode: 0o600 });
+  if (process.platform !== "win32") {
+    chmodSync(tmpFile, 0o600);
+  }
+  renameSync(tmpFile, tokenFile);
+}
 
 function loadTokensFromEnv(): TokenState | null {
   const accessToken = process.env.BLING_ACCESS_TOKEN;
@@ -30,24 +66,53 @@ function loadTokensFromEnv(): TokenState | null {
 
 export function getTokenState(): TokenState | null {
   if (!tokenState) {
-    tokenState = loadTokensFromEnv();
+    tokenState = loadTokensFromDisk() ?? loadTokensFromEnv();
   }
   return tokenState;
+}
+
+export function resetTokenStateForTests(): void {
+  tokenState = null;
+  inFlightRefresh = null;
 }
 
 export function updateTokens(accessToken: string, refreshToken: string, expiresIn?: number): void {
   tokenState = {
     accessToken,
     refreshToken,
-    expiresAt: expiresIn ? Date.now() + expiresIn * 1000 : undefined,
+    expiresAt:
+      typeof expiresIn === "number" && Number.isFinite(expiresIn)
+        ? Date.now() + expiresIn * 1000
+        : undefined,
   };
   process.env.BLING_ACCESS_TOKEN = accessToken;
   if (refreshToken) {
     process.env.BLING_REFRESH_TOKEN = refreshToken;
   }
+  persistTokensToDisk(tokenState);
 }
 
-export async function refreshAccessToken(): Promise<TokenState> {
+async function parseOAuthTokenJson(
+  response: Response,
+  contextLabel: string
+): Promise<{
+  access_token?: string;
+  refresh_token?: string;
+  expires_in?: number;
+  error?: string;
+  error_description?: string;
+}> {
+  const text = await response.text();
+  try {
+    return text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  } catch {
+    throw new Error(
+      `Resposta inválida de ${contextLabel} (HTTP ${response.status}): ${text.slice(0, 500)}`
+    );
+  }
+}
+
+async function performRefreshAccessToken(): Promise<TokenState> {
   const state = getTokenState();
   const clientId = process.env.BLING_CLIENT_ID;
   const clientSecret = process.env.BLING_CLIENT_SECRET;
@@ -78,15 +143,10 @@ export async function refreshAccessToken(): Promise<TokenState> {
       "enable-jwt": "1",
     },
     body: body.toString(),
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
 
-  const json = (await response.json()) as {
-    access_token?: string;
-    refresh_token?: string;
-    expires_in?: number;
-    error?: string;
-    error_description?: string;
-  };
+  const json = await parseOAuthTokenJson(response, "OAuth refresh");
 
   if (!response.ok || !json.access_token) {
     throw new Error(
@@ -96,6 +156,15 @@ export async function refreshAccessToken(): Promise<TokenState> {
 
   updateTokens(json.access_token, json.refresh_token ?? state.refreshToken, json.expires_in);
   return tokenState!;
+}
+
+export async function refreshAccessToken(): Promise<TokenState> {
+  if (!inFlightRefresh) {
+    inFlightRefresh = performRefreshAccessToken().finally(() => {
+      inFlightRefresh = null;
+    });
+  }
+  return inFlightRefresh;
 }
 
 async function ensureAccessToken(): Promise<string> {
@@ -140,10 +209,26 @@ function buildQueryString(query?: BlingRequestOptions["query"]): string {
   return qs ? `?${qs}` : "";
 }
 
-function normalizePath(path: string): string {
+export function normalizePath(path: string): string {
+  if (!path || typeof path !== "string") {
+    throw new Error("Caminho inválido: informe um path não vazio.");
+  }
+  if (
+    path.includes("..") ||
+    path.includes("\\") ||
+    path.includes("?") ||
+    path.includes("#") ||
+    /%(?:2e|2f|5c)/i.test(path) ||
+    /[\s\x00-\x1f\x7f]/.test(path)
+  ) {
+    throw new Error("Caminho inválido: '..', '\\', '?', '#', espaços e caracteres de controle não são permitidos.");
+  }
   const cleaned = path.startsWith("/") ? path : `/${path}`;
-  if (cleaned.startsWith("/Api/v3")) {
-    return cleaned.replace("/Api/v3", "");
+  if (cleaned === "/Api/v3") {
+    return "/";
+  }
+  if (cleaned.startsWith("/Api/v3/")) {
+    return cleaned.slice("/Api/v3".length);
   }
   return cleaned;
 }
@@ -153,7 +238,11 @@ export async function blingRequest<T = BlingApiResponse>(
 ): Promise<T> {
   const accessToken = await ensureAccessToken();
   const normalizedPath = normalizePath(options.path);
-  const url = `${BLING_API_BASE}${normalizedPath}${buildQueryString(options.query)}`;
+  const urlObj = new URL(`${BLING_API_BASE}${normalizedPath}${buildQueryString(options.query)}`);
+  if (urlObj.origin !== "https://api.bling.com.br" || !urlObj.pathname.startsWith("/Api/v3/")) {
+    throw new Error(`Path fora da raiz permitida /Api/v3/: ${urlObj.pathname}`);
+  }
+  const url = urlObj.toString();
 
   const headers: Record<string, string> = {
     Authorization: `Bearer ${accessToken}`,
@@ -161,7 +250,11 @@ export async function blingRequest<T = BlingApiResponse>(
     "enable-jwt": "1",
   };
 
-  const init: RequestInit = { method: options.method, headers };
+  const init: RequestInit = {
+    method: options.method,
+    headers,
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  };
 
   if (options.body !== undefined && options.method !== "GET") {
     headers["Content-Type"] = "application/json";
@@ -244,6 +337,11 @@ export function getOAuthAuthorizeUrl(): string {
   const state = crypto.randomUUID();
   const now = Date.now();
   pruneExpiredOAuthStates(now);
+  while (pendingOAuthStates.size >= MAX_OAUTH_STATES) {
+    const oldestKey = pendingOAuthStates.keys().next().value;
+    if (oldestKey === undefined) break;
+    pendingOAuthStates.delete(oldestKey);
+  }
   pendingOAuthStates.set(state, now + OAUTH_STATE_TTL_MS);
 
   const params = new URLSearchParams({
@@ -280,15 +378,10 @@ export async function exchangeAuthorizationCode(code: string): Promise<TokenStat
       "enable-jwt": "1",
     },
     body: body.toString(),
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
 
-  const json = (await response.json()) as {
-    access_token?: string;
-    refresh_token?: string;
-    expires_in?: number;
-    error?: string;
-    error_description?: string;
-  };
+  const json = await parseOAuthTokenJson(response, "OAuth token exchange");
 
   if (!response.ok || !json.access_token) {
     throw new Error(

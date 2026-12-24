@@ -9,19 +9,31 @@ import express, { type Request, type Response } from "express";
 import { consumeOAuthState, exchangeAuthorizationCode } from "./services/bling-client.js";
 import { escapeHtml, isAuthorizedHttpRequest } from "./services/http-security.js";
 import { registerDomainTools } from "./tools/domain.js";
-import { registerApiTools, registerDocsTools } from "./tools/index.js";
+import { attachToolManifestCollector, registerApiTools, registerDocsTools } from "./tools/index.js";
 
 const SERVER_NAME = "bling-mcp-server";
 const SERVER_VERSION = "1.0.0";
-const SSE_KEEPALIVE_MS = 25_000;
+const MAX_SESSIONS = 100;
+const SESSION_IDLE_TTL_MS = 30 * 60_000;
+const SESSION_SWEEP_INTERVAL_MS = 60_000;
 
 interface SessionEntry {
   server: McpServer;
   transport: StreamableHTTPServerTransport;
-  heartbeat?: ReturnType<typeof setInterval>;
+  lastSeenAt: number;
 }
 
 const sessions = new Map<string, SessionEntry>();
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, entry] of sessions.entries()) {
+    if (now - entry.lastSeenAt > SESSION_IDLE_TTL_MS) {
+      sessions.delete(id);
+      void entry.transport.close().catch(() => {});
+    }
+  }
+}, SESSION_SWEEP_INTERVAL_MS).unref();
 
 function getSessionId(req: Request): string | undefined {
   const header = req.headers["mcp-session-id"];
@@ -34,6 +46,7 @@ function createServer(): McpServer {
     version: SERVER_VERSION,
   });
 
+  attachToolManifestCollector(server);
   registerApiTools(server);
   registerDocsTools(server);
   registerDomainTools(server);
@@ -41,56 +54,57 @@ function createServer(): McpServer {
   return server;
 }
 
-function startSseKeepalive(entry: SessionEntry): void {
-  if (entry.heartbeat) return;
-
-  entry.heartbeat = setInterval(() => {
-    try {
-      const internal = (
-        entry.transport as unknown as {
-          _webStandardTransport?: {
-            _streamMapping?: Map<string, { controller?: ReadableStreamDefaultController; encoder?: InstanceType<typeof TextEncoder> }>;
-          };
-        }
-      )._webStandardTransport;
-
-      const stream = internal?._streamMapping?.get("_GET_stream");
-      if (stream?.controller && stream?.encoder) {
-        stream.controller.enqueue(stream.encoder.encode(": keepalive\n\n"));
+async function evictOldestSessionIfNeeded(): Promise<void> {
+  while (sessions.size >= MAX_SESSIONS) {
+    let oldestId: string | undefined;
+    let oldestTime = Infinity;
+    for (const [id, entry] of sessions.entries()) {
+      if (entry.lastSeenAt < oldestTime) {
+        oldestTime = entry.lastSeenAt;
+        oldestId = id;
       }
-    } catch {
-      // stream pode não estar aberto ainda
     }
-  }, SSE_KEEPALIVE_MS);
-}
-
-function stopSseKeepalive(entry: SessionEntry): void {
-  if (!entry.heartbeat) return;
-  clearInterval(entry.heartbeat);
-  entry.heartbeat = undefined;
+    if (!oldestId) break;
+    const evicted = sessions.get(oldestId);
+    sessions.delete(oldestId);
+    if (evicted) {
+      await evicted.transport.close().catch(() => {});
+    }
+  }
 }
 
 async function handleMcpPost(req: Request, res: Response): Promise<void> {
   const sessionId = getSessionId(req);
   let entry: SessionEntry | undefined;
 
-  if (sessionId && sessions.has(sessionId)) {
+  if (sessionId) {
     entry = sessions.get(sessionId);
-  } else if (!sessionId && isInitializeRequest(req.body)) {
+    if (!entry) {
+      res.status(404).json({
+        jsonrpc: "2.0",
+        error: {
+          code: -32001,
+          message: "Session not found",
+        },
+        id: null,
+      });
+      return;
+    }
+    entry.lastSeenAt = Date.now();
+  } else if (isInitializeRequest(req.body)) {
+    await evictOldestSessionIfNeeded();
     const server = createServer();
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       enableDnsRebindingProtection: false,
       onsessioninitialized: (id) => {
         sessions.set(id, entry!);
-        startSseKeepalive(entry!);
       },
     });
 
-    entry = { server, transport };
+    entry = { server, transport, lastSeenAt: Date.now() };
 
     transport.onclose = () => {
-      stopSseKeepalive(entry!);
       if (transport.sessionId) {
         sessions.delete(transport.sessionId);
       }
@@ -109,25 +123,38 @@ async function handleMcpPost(req: Request, res: Response): Promise<void> {
     return;
   }
 
-  await entry!.transport.handleRequest(req, res, req.body);
+  await entry.transport.handleRequest(req, res, req.body);
 }
 
 async function handleMcpStream(req: Request, res: Response): Promise<void> {
   const sessionId = getSessionId(req);
 
-  if (!sessionId || !sessions.has(sessionId)) {
+  if (!sessionId) {
     res.status(400).json({
       jsonrpc: "2.0",
       error: {
         code: -32000,
-        message: "Bad Request: sessão MCP inválida ou ausente",
+        message: "Bad Request: sessão MCP ausente",
       },
       id: null,
     });
     return;
   }
 
-  const entry = sessions.get(sessionId)!;
+  const entry = sessions.get(sessionId);
+  if (!entry) {
+    res.status(404).json({
+      jsonrpc: "2.0",
+      error: {
+        code: -32001,
+        message: "Session not found",
+      },
+      id: null,
+    });
+    return;
+  }
+
+  entry.lastSeenAt = Date.now();
   entry.transport.closeStandaloneSSEStream();
   await entry.transport.handleRequest(req, res);
 }
@@ -167,7 +194,7 @@ async function runHttp(): Promise<void> {
     }
 
     if (!consumeOAuthState(state)) {
-      res.status(400).send("<h1>Estado OAuth inválido</h1><p>Inicie a autorização novamente via bling_get_auth_url.</p>");
+      res.status(400).send("<h1>Estado OAuth inválido</h1><p>Inicie a autorização novamente via bling_get_oauth_url.</p>");
       return;
     }
 
@@ -215,7 +242,7 @@ async function runHttp(): Promise<void> {
   app.get("/mcp", handleMcpStream);
   app.delete("/mcp", handleMcpStream);
 
-  const port = parseInt(process.env.PORT ?? "80", 10);
+  const port = parseInt(process.env.PORT ?? "8080", 10);
   app.listen(port, "0.0.0.0", () => {
     console.error(`${SERVER_NAME} v${SERVER_VERSION} HTTP em :${port}/mcp (SSE com sessões)`);
   });

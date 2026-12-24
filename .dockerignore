@@ -1,7 +1,11 @@
 node_modules
 dist
+output
+tests
+.github
 .git
 .env
 .env.*
 *.log
+*.md
 .DS_Store

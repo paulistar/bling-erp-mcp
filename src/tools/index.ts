@@ -2,16 +2,76 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import {
   blingRequest,
+  consumeOAuthState,
   exchangeAuthorizationCode,
   getAuthStatus,
   getOAuthAuthorizeUrl,
   refreshAccessToken,
 } from "../services/bling-client.js";
 import { toolError, toolResult } from "../services/format.js";
+import { registerDomainTools } from "./domain.js";
+
+export interface ToolManifestEntry {
+  name: string;
+  description: string;
+  inputSchemaKeys: string[];
+  readOnlyHint: boolean;
+  destructiveHint: boolean;
+  idempotentHint: boolean;
+  openWorldHint: boolean;
+  sha256: string;
+}
+
+interface RawToolRecord {
+  name: string;
+  description: string;
+  inputSchemaKeys: string[];
+  readOnlyHint: boolean;
+  destructiveHint: boolean;
+  idempotentHint: boolean;
+  openWorldHint: boolean;
+}
+
+const serverToolRecords = new WeakMap<McpServer, Map<string, RawToolRecord>>();
+
+export function attachToolManifestCollector(server: McpServer): void {
+  if (serverToolRecords.has(server)) return;
+  const records = new Map<string, RawToolRecord>();
+  serverToolRecords.set(server, records);
+
+  const origRegisterTool = server.registerTool.bind(server);
+  server.registerTool = ((
+    name: string,
+    config: {
+      description?: string;
+      inputSchema?: Record<string, unknown>;
+      annotations?: {
+        readOnlyHint?: boolean;
+        destructiveHint?: boolean;
+        idempotentHint?: boolean;
+        openWorldHint?: boolean;
+      };
+    },
+    cb: unknown
+  ) => {
+    const inputSchemaKeys = config.inputSchema ? Object.keys(config.inputSchema).sort() : [];
+    const ann = config.annotations ?? {};
+    records.set(name, {
+      name,
+      description: config.description ?? "",
+      inputSchemaKeys,
+      readOnlyHint: Boolean(ann.readOnlyHint),
+      destructiveHint: ann.destructiveHint !== undefined ? Boolean(ann.destructiveHint) : true,
+      idempotentHint: Boolean(ann.idempotentHint),
+      openWorldHint: ann.openWorldHint !== undefined ? Boolean(ann.openWorldHint) : true,
+    });
+    return origRegisterTool(name, config as never, cb as never);
+  }) as typeof server.registerTool;
+}
 
 interface EndpointDoc {
   module: string;
@@ -47,7 +107,7 @@ Limites: 3 req/s, 120.000 req/dia, até 100 registros por página (parâmetro pa
           .min(1)
           .describe("Caminho do endpoint, ex: /produtos ou /pedidos/vendas/123"),
         query: z
-          .record(z.union([z.string(), z.number(), z.boolean(), z.array(z.string())]))
+          .record(z.string(), z.union([z.string(), z.number(), z.boolean(), z.array(z.string())]))
           .optional()
           .describe("Query params, ex: { pagina: 1, limite: 50, criterio: 'camiseta' }"),
         body: z.unknown().optional().describe("Corpo JSON para POST/PUT/PATCH"),
@@ -160,6 +220,7 @@ Limites: 3 req/s, 120.000 req/dia, até 100 registros por página (parâmetro pa
       description: "Troca o authorization_code obtido após autorização OAuth por access_token e refresh_token.",
       inputSchema: {
         code: z.string().min(1).describe("Authorization code retornado na URL de callback"),
+        state: z.string().min(1).describe("State OAuth retornado na URL de callback"),
       },
       annotations: {
         readOnlyHint: false,
@@ -168,13 +229,16 @@ Limites: 3 req/s, 120.000 req/dia, até 100 registros por página (parâmetro pa
         openWorldHint: true,
       },
     },
-    async ({ code }) => {
+    async ({ code, state }) => {
       try {
-        const state = await exchangeAuthorizationCode(code);
+        if (!consumeOAuthState(state)) {
+          throw new Error("Estado OAuth inválido ou expirado. Gere uma nova URL via bling_get_oauth_url.");
+        }
+        const tokenState = await exchangeAuthorizationCode(code);
         return toolResult({
           success: true,
           message: "Tokens obtidos com sucesso. Salve BLING_ACCESS_TOKEN e BLING_REFRESH_TOKEN nas variáveis de ambiente.",
-          expiresAt: state.expiresAt ? new Date(state.expiresAt).toISOString() : undefined,
+          expiresAt: tokenState.expiresAt ? new Date(tokenState.expiresAt).toISOString() : undefined,
         });
       } catch (error) {
         return toolError(error);
@@ -239,10 +303,13 @@ export function registerDocsTools(server: McpServer): void {
       },
     },
     async ({ path }) => {
-      const normalized = path.startsWith("/") ? path : `/${path}`;
-      const matches = endpoints.filter(
-        (ep) => ep.path === normalized || ep.path.startsWith(normalized)
-      );
+      const normalized = (path.startsWith("/") ? path : `/${path}`).replace(/\/+$/, "") || "/";
+      const matches =
+        normalized === "/"
+          ? endpoints.filter((ep) => ep.path === "/")
+          : endpoints.filter(
+              (ep) => ep.path === normalized || ep.path.startsWith(`${normalized}/`)
+            );
       if (!matches.length) {
         return toolResult({
           found: false,
@@ -287,7 +354,7 @@ export function registerDocsTools(server: McpServer): void {
     {
       title: "Manifesto SHA-256 das tools Bling",
       description:
-        "Retorna o manifesto canônico com hashes SHA-256 e classificação de segurança das principais tools MCP do servidor.",
+        "Retorna o manifesto canônico com hashes SHA-256 e classificação de segurança das tools MCP registradas no servidor.",
       inputSchema: {},
       annotations: {
         readOnlyHint: true,
@@ -296,33 +363,24 @@ export function registerDocsTools(server: McpServer): void {
         openWorldHint: false,
       },
     },
-    async () => toolResult({ server: "bling-mcp-server", tools: getBlingToolManifest() })
+    async () => toolResult({ server: "bling-mcp-server", tools: getBlingToolManifest(server) })
   );
 }
 
-export function getBlingToolManifest() {
-  const catalog = [
-    { name: "bling_api_request", readOnlyHint: false, destructiveHint: true, idempotentHint: false },
-    { name: "bling_get_auth_status", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
-    { name: "bling_refresh_token", readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-    { name: "bling_get_oauth_url", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
-    { name: "bling_exchange_code", readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-    { name: "bling_search_endpoints", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
-    { name: "bling_get_endpoint_info", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
-    { name: "bling_api_overview", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
-    { name: "bling_get_tool_manifest", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
-    { name: "bling_list_produtos", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
-    { name: "bling_get_produto", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
-    { name: "bling_list_contatos", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
-    { name: "bling_get_contato", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
-    { name: "bling_list_pedidos_vendas", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
-    { name: "bling_get_pedido_venda", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
-    { name: "bling_get_estoque_saldos", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
-    { name: "bling_list_depositos", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
-    { name: "bling_list_categorias_produtos", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
-  ];
-  return catalog.map((item) => ({
-    ...item,
-    sha256: createHash("sha256").update(JSON.stringify(item), "utf8").digest("hex"),
-  }));
+export function getBlingToolManifest(server?: McpServer): ToolManifestEntry[] {
+  let targetServer = server;
+  if (!targetServer || !serverToolRecords.has(targetServer)) {
+    targetServer = new McpServer({ name: "bling-mcp-server", version: "1.0.0" });
+    attachToolManifestCollector(targetServer);
+    registerApiTools(targetServer);
+    registerDocsTools(targetServer);
+    registerDomainTools(targetServer);
+  }
+  const records = serverToolRecords.get(targetServer)!;
+  return [...records.values()]
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((item) => ({
+      ...item,
+      sha256: createHash("sha256").update(JSON.stringify(item), "utf8").digest("hex"),
+    }));
 }

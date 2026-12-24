@@ -1,4 +1,4 @@
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 
 export function escapeHtml(value: string): string {
   return value
@@ -20,10 +20,7 @@ export function isAuthorizedHttpRequest(
   if (!authHeader.startsWith(prefix)) {
     return false;
   }
-  const provided = Buffer.from(authHeader.slice(prefix.length), "utf8");
-  const expected = Buffer.from(expectedToken, "utf8");
-  if (provided.length !== expected.length) {
-    return false;
-  }
-  return timingSafeEqual(provided, expected);
+  const providedDigest = createHash("sha256").update(authHeader.slice(prefix.length), "utf8").digest();
+  const expectedDigest = createHash("sha256").update(expectedToken, "utf8").digest();
+  return timingSafeEqual(providedDigest, expectedDigest);
 }
