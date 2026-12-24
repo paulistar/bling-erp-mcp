@@ -302,11 +302,24 @@ export function registerDocsTools(server: McpServer): void {
 
 export function getBlingToolManifest() {
   const catalog = [
-    { name: "bling_get_auth_status", readOnlyHint: true, destructiveHint: false },
-    { name: "bling_search_endpoints", readOnlyHint: true, destructiveHint: false },
-    { name: "bling_get_endpoint_info", readOnlyHint: true, destructiveHint: false },
-    { name: "bling_api_overview", readOnlyHint: true, destructiveHint: false },
-    { name: "bling_api_request", readOnlyHint: false, destructiveHint: true },
+    { name: "bling_api_request", readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+    { name: "bling_get_auth_status", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    { name: "bling_refresh_token", readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    { name: "bling_get_oauth_url", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    { name: "bling_exchange_code", readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    { name: "bling_search_endpoints", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    { name: "bling_get_endpoint_info", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    { name: "bling_api_overview", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    { name: "bling_get_tool_manifest", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    { name: "bling_list_produtos", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    { name: "bling_get_produto", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    { name: "bling_list_contatos", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    { name: "bling_get_contato", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    { name: "bling_list_pedidos_vendas", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    { name: "bling_get_pedido_venda", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    { name: "bling_get_estoque_saldos", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    { name: "bling_list_depositos", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    { name: "bling_list_categorias_produtos", readOnlyHint: true, destructiveHint: false, idempotentHint: true },
   ];
   return catalog.map((item) => ({
     ...item,

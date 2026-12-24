@@ -230,9 +230,11 @@ describe("Error Sanitization and Response Formatting", () => {
     assert.equal(isAuthorizedHttpRequest("Bearer secret123", undefined), false);
   });
 
-  it("computes deterministic SHA-256 tool manifest entries", () => {
+  it("computes deterministic SHA-256 tool manifest entries for all 18 tools", () => {
     const manifest = getBlingToolManifest();
-    assert.ok(manifest.length >= 5);
+    assert.equal(manifest.length, 18);
+    assert.ok(manifest.some((t) => t.name === "bling_list_produtos"));
+    assert.ok(manifest.some((t) => t.name === "bling_get_tool_manifest"));
     for (const entry of manifest) {
       assert.match(entry.sha256, /^[a-f0-9]{64}$/);
     }
